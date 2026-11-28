@@ -9,7 +9,16 @@ import { parseName, safeParse, userToApi, type UserRow } from "../store";
 
 // ---------- setting key / oneof 字段映射 ----------
 
-const SETTING_KEYS = ["GENERAL", "STORAGE", "MEMO_RELATED", "TAGS", "NOTIFICATION", "AI"] as const;
+const SETTING_KEYS = [
+  "GENERAL",
+  "STORAGE",
+  "MEMO_RELATED", // 旧版 key，保留以兼容旧前端
+  "TAGS",
+  "NOTIFICATION",
+  "AI",
+  "ACCESS", // 26.11.2 新增
+  "USAGE_LIMITS", // 26.11.2 新增
+] as const;
 type SettingKey = (typeof SETTING_KEYS)[number];
 
 const ONEOF_FIELD: Record<SettingKey, string> = {
@@ -19,6 +28,8 @@ const ONEOF_FIELD: Record<SettingKey, string> = {
   TAGS: "tagsSetting",
   NOTIFICATION: "notificationSetting",
   AI: "aiSetting",
+  ACCESS: "accessSetting",
+  USAGE_LIMITS: "usageLimitsSetting",
 };
 
 /** 仅 ADMIN 可读的 key */
@@ -48,10 +59,15 @@ const defaultSettingValue = (key: SettingKey): Record<string, any> => {
       };
     case "MEMO_RELATED":
       return {
-        contentLengthLimit: 8192,
+        contentLengthLimit: 65536,
         enableDoubleClickEdit: true,
         reactions: ["👍", "👎", "❤️", "🎉", "😄", "😢", "😮", "🙏"],
       };
+    case "ACCESS":
+      //  fork 默认开放公开访问（与 GetInstanceProfile 的 accessMode 一致）
+      return { accessMode: "INSTANCE_ACCESS_MODE_PUBLIC" };
+    case "USAGE_LIMITS":
+      return { limits: [] };
     default:
       return {};
   }
@@ -77,11 +93,17 @@ const redactAiSetting = (value: Record<string, any>): Record<string, any> => ({
 // ---------- GetInstanceProfile ----------
 
 rpc("InstanceService", "GetInstanceProfile", "optional", async (_request, ctx) => {
-  const admin = await ctx.env.DB.prepare("SELECT * FROM user WHERE role = 'ADMIN' ORDER BY id ASC LIMIT 1").first<UserRow>();
+  const [admin, userCount] = await Promise.all([
+    ctx.env.DB.prepare("SELECT * FROM user WHERE role = 'ADMIN' ORDER BY id ASC LIMIT 1").first<UserRow>(),
+    ctx.env.DB.prepare("SELECT COUNT(*) AS c FROM user").first<{ c: number }>(),
+  ]);
   return {
-    version: "0.29.1",
+    version: "26.11.2",
     demo: false,
     instanceUrl: ctx.env.BASE_URL || new URL(ctx.req.url).origin,
+    // 26.11.2 前端用 accessMode / needsSetup 决定匿名访问与初始化引导
+    accessMode: "INSTANCE_ACCESS_MODE_PUBLIC",
+    needsSetup: (userCount?.c ?? 0) === 0,
     // admin 缺失时省略字段,前端据此跳转初始化建号页
     ...(admin ? { admin: userToApi(admin, { includeSensitive: false }) } : {}),
     commit: "",
@@ -114,7 +136,8 @@ rpc("InstanceService", "BatchGetInstanceSettings", "optional", async (request, c
     if (key === "AI" && !admin) value = redactAiSetting(value);
     settings.push(settingToApi(key, value));
   }
-  return { settings };
+  // 26.11.2 字段名为 instanceSettings，旧前端读 settings，两者都输出
+  return { settings, instanceSettings: settings };
 });
 
 // ---------- UpdateInstanceSetting ----------
@@ -149,7 +172,8 @@ const preserveInputOnlyFields = (key: SettingKey, next: Record<string, any>, old
 rpc("InstanceService", "UpdateInstanceSetting", "required", async (request, ctx) => {
   if (!isAdmin(ctx.auth)) throw permissionDenied();
 
-  const setting = request?.setting;
+  // 26.11.2 请求字段为 instanceSetting，旧前端为 setting
+  const setting = request?.instanceSetting ?? request?.setting;
   const key = parseSettingKey(setting?.name);
   if (!key) throw invalidArgument(`invalid setting name: ${setting?.name ?? ""}`);
 

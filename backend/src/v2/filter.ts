@@ -57,7 +57,7 @@ const tokenize = (input: string): Token[] => {
       i += 2;
       continue;
     }
-    if ("()[]<>!,.".includes(ch)) {
+    if ("()[]<>!,.-".includes(ch)) {
       tokens.push({ kind: "op", value: ch });
       i++;
       continue;
@@ -74,6 +74,8 @@ const FIELD_SQL: Record<string, string> = {
   updated_ts: "m.updated_ts",
   visibility: "m.visibility",
   creator: "u.username",
+  // 26.11.2 支持 name in ["memos/a", "memos/b"]
+  name: "('memos/' || m.uid)",
 };
 
 const BOOL_SQL: Record<string, string> = {
@@ -82,6 +84,28 @@ const BOOL_SQL: Record<string, string> = {
   has_link: "json_extract(m.payload, '$.property.hasLink') = 1",
   has_code: "json_extract(m.payload, '$.property.hasCode') = 1",
   has_incomplete_tasks: "json_extract(m.payload, '$.property.hasIncompleteTasks') = 1",
+  // 26.11.2 裸布尔字段
+  has_location: "json_extract(m.payload, '$.location') IS NOT NULL",
+  has_attachments: "EXISTS (SELECT 1 FROM attachment a WHERE a.memo_id = m.id)",
+  has_image:
+    "(m.content LIKE '%![%' OR EXISTS (SELECT 1 FROM attachment a WHERE a.memo_id = m.id AND a.type LIKE 'image/%'))",
+};
+
+/** CEL duration("24h"|"30m"|"1d"|...) → 秒 */
+const durationSeconds = (raw: string): number => {
+  const m = raw.trim().match(/^(\d+(?:\.\d+)?)(ns|us|ms|s|m|h|d)$/);
+  if (!m) throw invalidArgument(`filter: unsupported duration "${raw}"`);
+  const n = Number(m[1]);
+  const factors: Record<string, number> = {
+    ns: 1e-9,
+    us: 1e-6,
+    ms: 1e-3,
+    s: 1,
+    m: 60,
+    h: 3600,
+    d: 86400,
+  };
+  return Math.floor(n * factors[m[2]]);
 };
 
 // creator == "users/{username}" → username 比较
@@ -162,18 +186,61 @@ export class FilterParser {
 
     const nextTok = this.peek();
 
-    // content.contains("x")
+    // 方法调用：content.contains("x") / tags.exists(t, t.startsWith("x"))
     if (nextTok?.kind === "op" && nextTok.value === ".") {
       this.next();
       const method = this.next();
-      if (method.kind !== "ident" || method.value !== "contains") throw invalidArgument("filter: only .contains() is supported");
+      if (method.kind !== "ident") throw invalidArgument("filter: expected method name");
       this.expectOp("(");
-      const arg = this.next();
-      if (arg.kind !== "string") throw invalidArgument("filter: contains() expects a string");
-      this.expectOp(")");
-      if (field !== "content") throw invalidArgument(`filter: ${field}.contains() not supported`);
-      this.params.push(`%${escapeLike(arg.value)}%`);
-      return `m.content LIKE ? ESCAPE '\\'`;
+
+      if (method.value === "contains" && field === "content") {
+        const arg = this.next();
+        if (arg.kind !== "string") throw invalidArgument("filter: contains() expects a string");
+        this.expectOp(")");
+        this.params.push(`%${escapeLike(arg.value)}%`);
+        return `m.content LIKE ? ESCAPE '\\'`;
+      }
+
+      if ((method.value === "exists" || method.value === "exists_one") && (field === "tags" || field === "tag")) {
+        const varTok = this.next();
+        if (varTok.kind !== "ident") throw invalidArgument("filter: exists() expects a lambda variable");
+        this.expectOp(",");
+        let rows: string;
+        const second = this.next();
+        if (second.kind === "ident" && second.value === varTok.value && this.peek()?.kind === "op" &&
+            ["==", "!="].includes((this.peek() as { value: string }).value)) {
+          // tags.exists(t, t == "x")
+          const cmp = (this.next() as { value: string }).value;
+          const lit = this.next();
+          if (lit.kind !== "string") throw invalidArgument("filter: lambda expects a string literal");
+          this.expectOp(")");
+          this.params.push(lit.value);
+          rows = `SELECT 1 FROM json_each(m.payload, '$.tags') WHERE json_each.value ${cmp === "==" ? "=" : "!="} ?`;
+        } else {
+          // tags.exists(t, t.startsWith("x")) / contains / endsWith
+          if (second.kind !== "ident" || second.value !== varTok.value) {
+            throw invalidArgument("filter: unsupported lambda expression");
+          }
+          this.expectOp(".");
+          const fn = this.next();
+          if (fn.kind !== "ident" || !["startsWith", "contains", "endsWith"].includes(fn.value)) {
+            throw invalidArgument("filter: unsupported lambda method");
+          }
+          this.expectOp("(");
+          const arg = this.next();
+          if (arg.kind !== "string") throw invalidArgument("filter: lambda method expects a string");
+          this.expectOp(")");
+          this.expectOp(")");
+          const escaped = escapeLike(arg.value);
+          const pattern =
+            fn.value === "startsWith" ? `${escaped}%` : fn.value === "endsWith" ? `%${escaped}` : `%${escaped}%`;
+          this.params.push(pattern);
+          rows = `SELECT 1 FROM json_each(m.payload, '$.tags') WHERE json_each.value LIKE ? ESCAPE '\\'`;
+        }
+        return method.value === "exists_one" ? `(SELECT COUNT(*) FROM (${rows})) = 1` : `EXISTS (${rows})`;
+      }
+
+      throw invalidArgument(`filter: ${field}.${method.value}() not supported`);
     }
 
     // tag in ["a","b"] / visibility in [...]
@@ -199,9 +266,49 @@ export class FilterParser {
       let value: unknown;
       if (valueTok.kind === "string") value = valueTok.value;
       else if (valueTok.kind === "number") value = valueTok.value;
-      else if (valueTok.kind === "ident" && (valueTok.value === "true" || valueTok.value === "false"))
-        value = valueTok.value === "true";
-      else throw invalidArgument("filter: expected literal value");
+      else if (valueTok.kind === "ident") {
+        if (valueTok.value === "true") value = true;
+        else if (valueTok.value === "false") value = false;
+        else if (valueTok.value === "null") value = null;
+        else if (
+          valueTok.value === "now" &&
+          this.peek()?.kind === "op" &&
+          (this.peek() as { value: string }).value === "-"
+        ) {
+          // created_ts >= now - duration("24h")
+          this.next(); // '-'
+          const dur = this.next();
+          if (dur.kind !== "ident" || dur.value !== "duration") throw invalidArgument("filter: expected duration()");
+          this.expectOp("(");
+          const arg = this.next();
+          if (arg.kind !== "string") throw invalidArgument("filter: duration() expects a string");
+          this.expectOp(")");
+          value = Math.floor(Date.now() / 1000) - durationSeconds(arg.value);
+        } else throw invalidArgument("filter: expected literal value");
+      } else throw invalidArgument("filter: expected literal value");
+
+      // parent == null / parent == "memos/xxx"（26.11.2 评论过滤）
+      if (field === "parent") {
+        if (op !== "==" && op !== "!=") throw invalidArgument("filter: parent only supports ==/!=");
+        if (value !== null && typeof value !== "string") throw invalidArgument("filter: parent expects string or null");
+        let positive: string;
+        if (value === null) {
+          positive = `NOT EXISTS (SELECT 1 FROM memo_relation r WHERE r.memo_id = m.id AND r.type = 'COMMENT')`;
+        } else {
+          const uid = value.startsWith("memos/") ? value.slice("memos/".length) : value;
+          this.params.push(uid);
+          positive = `EXISTS (SELECT 1 FROM memo_relation r JOIN memo tm ON tm.id = r.related_memo_id
+            WHERE r.memo_id = m.id AND r.type = 'COMMENT' AND tm.uid = ?)`;
+        }
+        return op === "==" ? positive : `NOT (${positive})`;
+      }
+
+      // 本 fork 没有 Space：space == null 恒真，space != null 恒假
+      if (field === "space") {
+        if (op !== "==" && op !== "!=") throw invalidArgument("filter: space only supports ==/!=");
+        const isNull = value === null;
+        return (op === "==") === isNull ? "1=1" : "1=0";
+      }
 
       if (field === "tag" || field === "tags") {
         if (op !== "==" && op !== "!=") throw invalidArgument("filter: tag only supports ==/!=/in");

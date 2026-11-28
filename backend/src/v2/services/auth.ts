@@ -32,10 +32,14 @@ const startSession = async (
   const session = await createSession(env, user.id, req);
   responseHeaders.append("Set-Cookie", buildRefreshCookie(session.token, session.expiresAt));
   const access = await generateAccessToken(user, env.JWT_SECRET);
+  const expireTime = toTimestamp(access.expiresAt);
   return {
     user: userToApi(user, { includeSensitive: true }),
     accessToken: access.token,
-    accessTokenExpiresAt: toTimestamp(access.expiresAt),
+    // 26.11.2 使用 accessTokenExpireTime；旧字段同时保留以兼容旧前端
+    accessTokenExpireTime: expireTime,
+    accessTokenExpiresAt: expireTime,
+    expiresAt: expireTime,
   };
 };
 
@@ -199,8 +203,14 @@ rpc("AuthService", "RefreshToken", "optional", async (_request, ctx) => {
 
   ctx.responseHeaders.append("Set-Cookie", buildRefreshCookie(rotated.token, rotated.expiresAt));
   const access = await generateAccessToken(user, ctx.env.JWT_SECRET);
-  // 注意:此处字段名是 expiresAt(SignIn 响应里是 accessTokenExpiresAt)
-  return { accessToken: access.token, expiresAt: toTimestamp(access.expiresAt) };
+  const expireTime = toTimestamp(access.expiresAt);
+  // 26.11.2 使用 accessTokenExpireTime；旧字段同时保留以兼容旧前端
+  return {
+    accessToken: access.token,
+    accessTokenExpireTime: expireTime,
+    accessTokenExpiresAt: expireTime,
+    expiresAt: expireTime,
+  };
 });
 
 // ---------- GetCurrentUser ----------

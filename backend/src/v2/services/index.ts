@@ -8,3 +8,4 @@ import "./attachment";
 import "./shortcut";
 import "./idp";
 import "./ai";
+import "./space";

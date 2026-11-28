@@ -1,15 +1,25 @@
-import type { ReactNode } from "react";
 import { render, screen } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useCurrentUser", () => ({
   __esModule: true,
   default: vi.fn(),
 }));
 
+const initialization = vi.hoisted(() => ({ auth: true, instance: true }));
+
+vi.mock("@/contexts/AuthContext", () => ({
+  useAuth: () => ({ isInitialized: initialization.auth }),
+}));
+
+vi.mock("@/contexts/InstanceContext", () => ({
+  useInstance: () => ({ isInitialized: initialization.instance }),
+}));
+
 import useCurrentUser from "@/hooks/useCurrentUser";
-import { LandingRoute, RequireAuthRoute, RequireGuestRoute } from "@/router/guards";
+import { RequireAuthRoute, RequireFullInitializationRoute, RequireGuestRoute, RequireInstanceInitializationRoute } from "@/router/guards";
 
 const mockedUseCurrentUser = vi.mocked(useCurrentUser);
 
@@ -24,55 +34,40 @@ const LocationProbe = () => {
 const renderAt = (initialEntry: string, children: ReactNode) =>
   render(<MemoryRouter initialEntries={[initialEntry]}>{children}</MemoryRouter>);
 
-describe("LandingRoute", () => {
-  it("renders the nested home page for an authenticated visitor at /", () => {
-    mockedUseCurrentUser.mockReturnValue(fakeUser);
+beforeEach(() => {
+  initialization.auth = true;
+  initialization.instance = true;
+});
+
+describe("initialization guards", () => {
+  it("keeps instance-dependent pages hidden until instance settings settle", () => {
+    initialization.instance = false;
 
     renderAt(
-      "/",
+      "/auth",
       <Routes>
-        <Route path="/" element={<LandingRoute />}>
-          <Route index element={<div data-testid="home">home</div>} />
+        <Route element={<RequireInstanceInitializationRoute />}>
+          <Route path="/auth" element={<div data-testid="instance-ready">ready</div>} />
         </Route>
-        <Route path="/explore" element={<LocationProbe />} />
       </Routes>,
     );
 
-    expect(screen.getByTestId("home")).toHaveTextContent("home");
+    expect(screen.queryByTestId("instance-ready")).not.toBeInTheDocument();
   });
 
-  it("sends an unauthenticated visitor from the entry to /explore", () => {
-    mockedUseCurrentUser.mockReturnValue(undefined);
+  it("keeps non-feed pages hidden until both contexts fully initialize", () => {
+    initialization.auth = false;
 
     renderAt(
-      "/",
+      "/setting",
       <Routes>
-        <Route path="/" element={<LandingRoute />}>
-          <Route index element={<div data-testid="home">home</div>} />
+        <Route element={<RequireFullInitializationRoute />}>
+          <Route path="/setting" element={<div data-testid="fully-ready">ready</div>} />
         </Route>
-        <Route path="/explore" element={<LocationProbe />} />
       </Routes>,
     );
 
-    expect(screen.getByTestId("location").textContent).toBe("/explore");
-  });
-
-  it("preserves the query string and hash when redirecting an unauthenticated visitor", () => {
-    // Covers the regression in issue #5846: bookmarks pointing at `/?filter=...`
-    // must not drop their params on the trip through the landing redirect.
-    mockedUseCurrentUser.mockReturnValue(undefined);
-
-    renderAt(
-      "/?filter=tag:work#latest",
-      <Routes>
-        <Route path="/" element={<LandingRoute />}>
-          <Route index element={<div data-testid="home">home</div>} />
-        </Route>
-        <Route path="/explore" element={<LocationProbe />} />
-      </Routes>,
-    );
-
-    expect(screen.getByTestId("location").textContent).toBe("/explore?filter=tag:work#latest");
+    expect(screen.queryByTestId("fully-ready")).not.toBeInTheDocument();
   });
 });
 

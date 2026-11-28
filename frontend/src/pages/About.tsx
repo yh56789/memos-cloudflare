@@ -1,165 +1,165 @@
-import { ExternalLinkIcon } from "lucide-react";
-import { useEffect, useState } from "react";
-import TileSpriteStrip from "@/components/Placeholder/TileSpriteStrip";
-import { TILE_SPRITES, type TileSprite } from "@/components/Placeholder/tileSprites";
-import SettingGroup from "@/components/Settings/SettingGroup";
-import SettingSection from "@/components/Settings/SettingSection";
-import { Button } from "@/components/ui/button";
+import { Badge } from "@usememos/ui";
+import { BookOpenIcon, CodeXmlIcon, ExternalLinkIcon, GitForkIcon, GlobeIcon, HeartIcon, ScissorsIcon, SparklesIcon } from "lucide-react";
+import { useState } from "react";
+import MemosLogo from "@/components/MemosLogo";
+import { WelcomeGuideDialog } from "@/components/WelcomeGuide";
+import { useInstance } from "@/contexts/InstanceContext";
+import {
+  MEMOS_API_DOCUMENTATION_URL,
+  MEMOS_DOCUMENTATION_URL,
+  MEMOS_GITHUB_URL,
+  MEMOS_WEBSITE_URL,
+  WEB_CLIPPER_URL,
+} from "@/lib/constants";
+import { getReleaseTag } from "@/lib/release-version";
+import { useTranslate } from "@/utils/i18n";
 
-const SPRITE_SCALE = 2;
+const GITHUB_COMMIT_URL_PREFIX = "https://github.com/usememos/memos/commit/";
+const GITHUB_RELEASE_URL_PREFIX = "https://github.com/usememos/memos/releases/tag/";
 
-const PRODUCT_LINKS = [
-  { label: "Website", href: "https://usememos.com/" },
-  { label: "GitHub", href: "https://github.com/usememos/memos" },
-  { label: "Docs", href: "https://usememos.com/docs" },
-];
+const DEFAULT_TITLE = "Memos";
 
-const PRODUCT_POINTS = ["Open. Write. Done.", "Markdown-native.", "Fully yours."];
+/** One card per project link; the welcome guide reopens from a button in the same frame. */
+const PROJECT_CARD_CLASSES =
+  "group flex h-full flex-col rounded-mu-xl border border-mu-edge p-5 transition-colors hover:bg-mu-hover mu-focus focus-visible:border-mu-focus @min-[60rem]:p-6";
 
-const SPONSORS = [
-  {
-    label: "CodeRabbit",
-    href: "https://coderabbit.link/usememos",
-    description: "Cut code review time & bugs in half, instantly.",
-    lightLogo: "https://victorious-bubble-f69a016683.media.strapiapp.com/Orange_Typemark_43bf516c9d.svg",
-    darkLogo: "https://victorious-bubble-f69a016683.media.strapiapp.com/White_Typemark_79b9189d19.svg",
-  },
-  {
-    label: "Warp",
-    href: "https://go.warp.dev/memos",
-    description: "The agentic development environment.",
-    lightLogo: "https://raw.githubusercontent.com/warpdotdev/brand-assets/refs/heads/main/Logos/Warp-Wordmark-Black.png",
-    darkLogo: "https://raw.githubusercontent.com/warpdotdev/brand-assets/refs/heads/main/Logos/Warp-Wordmark-White.png",
-  },
-];
+const isCommitSha = (commit: string) => /^[0-9a-f]{7,40}$/i.test(commit);
 
-type Sponsor = (typeof SPONSORS)[number];
-
-const isDarkThemeName = (theme: string | null): boolean => {
-  return theme?.endsWith("-dark") || theme?.endsWith(".dark") || false;
-};
-
-const getCurrentThemeUsesDarkLogo = (): boolean => {
-  if (typeof document === "undefined") {
-    return false;
+const Chip = ({ href, children }: { href?: string; children: React.ReactNode }) => {
+  const className = "inline-flex max-w-full items-center rounded-mu-md bg-mu-well px-2 py-1 font-mono mu-caption break-all text-mu-text";
+  if (href) {
+    return (
+      <a
+        className={`${className} hover:bg-mu-hover border border-transparent mu-focus focus-visible:border-mu-focus`}
+        href={href}
+        target="_blank"
+        rel="noreferrer"
+      >
+        {children}
+      </a>
+    );
   }
-  return isDarkThemeName(document.documentElement.getAttribute("data-theme"));
+  return <span className={className}>{children}</span>;
 };
 
-const BirdSprite = ({ sprite }: { sprite: TileSprite }) => {
-  return (
-    <figure className="flex w-auto min-w-28 flex-none flex-col items-center gap-3 rounded-xl border border-border bg-muted/20 px-4 py-4 text-center">
-      <TileSpriteStrip sprite={sprite} scale={SPRITE_SCALE} className="size-16" testId="about-bird-sprite" />
-      <figcaption className="min-w-0">
-        <h3 className="font-mono text-sm text-foreground">{sprite.name}</h3>
-      </figcaption>
-    </figure>
-  );
-};
-
-const SponsorLogo = ({ sponsor }: { sponsor: Sponsor }) => {
-  const [usesDarkLogo, setUsesDarkLogo] = useState(getCurrentThemeUsesDarkLogo);
-
-  useEffect(() => {
-    const updateLogoTheme = () => setUsesDarkLogo(getCurrentThemeUsesDarkLogo());
-
-    updateLogoTheme();
-
-    const observer = new MutationObserver(updateLogoTheme);
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-
-    return () => observer.disconnect();
-  }, []);
-
-  return (
-    <img
-      className="h-9 max-w-44 object-contain object-left"
-      src={usesDarkLogo ? sponsor.darkLogo : sponsor.lightLogo}
-      alt={sponsor.label}
-    />
-  );
-};
+const SectionLabel = ({ children }: { children: React.ReactNode }) => <h2 className="mu-label text-mu-text-secondary">{children}</h2>;
 
 const About = () => {
+  const t = useTranslate();
+  const { profile, generalSetting } = useInstance();
+
+  const customProfile = generalSetting.customProfile;
+  const instanceTitle = customProfile?.title || DEFAULT_TITLE;
+  const isCustomBranded = instanceTitle !== DEFAULT_TITLE;
+
+  const releaseTag = getReleaseTag(profile.version);
+  const releaseUrl = releaseTag ? `${GITHUB_RELEASE_URL_PREFIX}${releaseTag}` : "";
+  const versionLabel = releaseTag ?? profile.version;
+  // The version chip is the one place for build identity: a release links to its
+  // tag, and a development build such as 26.10.18-dev.3bea6df links to its commit.
+  const commitUrl = isCommitSha(profile.commit) ? `${GITHUB_COMMIT_URL_PREFIX}${profile.commit}` : "";
+  const versionUrl = releaseUrl || commitUrl;
+
+  const buildRows: { label: string; value: React.ReactNode }[] = [];
+  if (isCustomBranded) {
+    buildRows.push({
+      label: t("about.distribution"),
+      value: <span className="mu-caption text-mu-text-secondary">{t("about.powered-by")}</span>,
+    });
+  }
+
+  const [guideOpen, setGuideOpen] = useState(false);
+
+  const projectLinks = [
+    { label: t("about.official-website"), note: t("about.official-website-note"), href: MEMOS_WEBSITE_URL, icon: GlobeIcon },
+    { label: t("about.documents"), note: t("about.documents-note"), href: MEMOS_DOCUMENTATION_URL, icon: BookOpenIcon },
+    { label: t("about.api-docs"), note: t("about.api-docs-note"), href: MEMOS_API_DOCUMENTATION_URL, icon: CodeXmlIcon },
+    {
+      label: t("about.github-repository"),
+      note: t("about.github-repository-note"),
+      href: MEMOS_GITHUB_URL,
+      icon: GitForkIcon,
+    },
+    { label: t("about.web-clipper"), note: t("about.web-clipper-platforms"), href: WEB_CLIPPER_URL, icon: ScissorsIcon },
+    { label: t("about.sponsor"), note: t("about.sponsor-note"), href: "https://github.com/sponsors/usememos", icon: HeartIcon },
+  ];
+
   return (
-    <section className="mx-auto w-full max-w-5xl min-h-full flex flex-col justify-start items-start sm:pt-3 md:pt-6 pb-8">
-      <div className="w-full px-4 sm:px-6">
-        <div className="w-full rounded-xl border border-border bg-background px-4 py-4 text-muted-foreground">
-          <SettingSection
-            title="About Memos"
-            description="Open-source, self-hosted note-taking built for quick capture: Markdown-native, lightweight, and fully yours."
-          >
-            <SettingGroup>
-              <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex min-w-0 items-center gap-3">
-                  <img className="size-12 shrink-0 select-none rounded-md" src="/logo.webp" alt="" draggable={false} />
-                  <div className="min-w-0">
-                    <h1 className="text-2xl font-semibold tracking-tight text-foreground">Memos</h1>
-                    <p className="mt-1 text-sm text-muted-foreground">Capture first. Keep it yours.</p>
-                  </div>
+    <section className="min-h-full w-full">
+      <div className="@container mx-auto w-full max-w-5xl py-8 sm:py-16">
+        <div className="grid gap-10 @min-[52rem]:grid-cols-[minmax(0,0.9fr)_minmax(0,1.5fr)] @min-[52rem]:gap-8">
+          <header className="min-w-0 @min-[52rem]:border-e @min-[52rem]:border-mu-line @min-[52rem]:pe-8 @min-[52rem]:pt-7">
+            <div className="space-y-3">
+              <MemosLogo as="h1" size="hero" />
+              {(profile.version || profile.demo) && (
+                <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                  {profile.version && (
+                    <Chip href={versionUrl || undefined}>
+                      <span className="mu-visually-hidden">{t("common.version")} </span>
+                      {versionLabel}
+                    </Chip>
+                  )}
+                  {profile.demo && (
+                    <Badge size="xs" tone="warning">
+                      {t("about.demo")}
+                    </Badge>
+                  )}
                 </div>
-                <div className="flex shrink-0 flex-wrap gap-2">
-                  {PRODUCT_LINKS.map((link) => (
-                    <Button key={link.href} asChild variant="outline" size="lg">
-                      <a href={link.href} target="_blank" rel="noreferrer">
-                        {link.label}
-                        <ExternalLinkIcon className="size-3.5" />
-                      </a>
-                    </Button>
+              )}
+            </div>
+            <p className="mt-6 text-balance mu-heading wrap-anywhere text-mu-text">
+              {customProfile?.description || "Simple note-taking for your everyday thoughts."}
+            </p>
+            <p className="mt-6 max-w-md mu-body text-mu-text-secondary">{t("about.description")}</p>
+
+            {buildRows.length > 0 && (
+              <section className="mt-8 border-t border-mu-line pt-5">
+                <SectionLabel>{t("about.build")}</SectionLabel>
+                <dl className="mt-3 flex flex-wrap gap-x-8 gap-y-4">
+                  {buildRows.map((row) => (
+                    <div key={row.label} className="min-w-0 max-w-full">
+                      <dt className="mu-caption text-mu-text-secondary">{row.label}</dt>
+                      <dd className="mt-2 flex min-h-6 items-center">{row.value}</dd>
+                    </div>
                   ))}
-                </div>
-              </div>
-            </SettingGroup>
+                </dl>
+              </section>
+            )}
+          </header>
 
-            <SettingGroup
-              showSeparator
-              title="Product"
-              description="A small timeline for notes that should be saved now and organized later."
-            >
-              <div className="grid gap-3 sm:grid-cols-3">
-                {PRODUCT_POINTS.map((item) => (
-                  <div key={item} className="rounded-lg bg-muted/40 px-3 py-2 text-sm text-foreground">
-                    {item}
-                  </div>
-                ))}
-              </div>
-            </SettingGroup>
-
-            <SettingGroup showSeparator title="Sponsors" description="Featured sponsors helping keep Memos open-source and independent.">
-              <section aria-label="Sponsors" className="grid gap-3 sm:grid-cols-2">
-                {SPONSORS.map((sponsor) => (
-                  <a
-                    key={sponsor.href}
-                    href={sponsor.href}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="group flex min-h-32 min-w-0 flex-col justify-between gap-5 rounded-lg border border-border bg-muted/20 px-4 py-4 text-muted-foreground transition-colors hover:border-primary/40 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-                  >
-                    <div className="flex min-w-0 items-start justify-between gap-4">
-                      <SponsorLogo sponsor={sponsor} />
-                      <ExternalLinkIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground" />
-                    </div>
-                    <div className="flex min-w-0 flex-col gap-3">
-                      <p className="text-sm leading-6 text-muted-foreground">{sponsor.description}</p>
-                      <span className="text-xs font-medium text-foreground transition-colors group-hover:text-primary">
-                        Visit {sponsor.label}
+          <section className="min-w-0">
+            <SectionLabel>{t("about.project")}</SectionLabel>
+            <nav aria-label={t("about.project-links")} className="mt-4">
+              <ul className="grid gap-3 @min-[28rem]:grid-cols-2 @min-[60rem]:gap-4">
+                {projectLinks.map((link) => (
+                  <li key={link.href} className="min-w-0">
+                    <a className={PROJECT_CARD_CLASSES} href={link.href} target="_blank" rel="noreferrer">
+                      <span className="flex items-center justify-between text-mu-text-secondary">
+                        <link.icon aria-hidden="true" className="mu-icon size-6 @min-[60rem]:size-7" />
+                        <ExternalLinkIcon aria-hidden="true" className="mu-icon transition-colors group-hover:text-mu-text" />
                       </span>
-                    </div>
-                  </a>
+                      <span className="mt-5 block mu-label text-mu-text">{link.label}</span>
+                      <span className="mt-1 block mu-caption text-mu-text-secondary">{link.note}</span>
+                    </a>
+                  </li>
                 ))}
-              </section>
-            </SettingGroup>
-
-            <SettingGroup showSeparator title="Birds" description="Pixel tile strips used by empty states.">
-              <section aria-label="Birds" className="flex flex-row flex-wrap gap-3">
-                {TILE_SPRITES.map((sprite) => (
-                  <BirdSprite key={sprite.name} sprite={sprite} />
-                ))}
-              </section>
-            </SettingGroup>
-          </SettingSection>
+                {!profile.demo && (
+                  <li className="min-w-0">
+                    <button type="button" className={`${PROJECT_CARD_CLASSES} w-full text-start`} onClick={() => setGuideOpen(true)}>
+                      <span className="flex items-center justify-between text-mu-text-secondary">
+                        <SparklesIcon aria-hidden="true" className="mu-icon size-6 @min-[60rem]:size-7" />
+                      </span>
+                      <span className="mt-5 block mu-label text-mu-text">{t("welcome.reopen")}</span>
+                      <span className="mt-1 block mu-caption text-mu-text-secondary">{t("welcome.reopen-note")}</span>
+                    </button>
+                  </li>
+                )}
+              </ul>
+            </nav>
+          </section>
         </div>
       </div>
+      <WelcomeGuideDialog open={guideOpen} onOpenChange={setGuideOpen} />
     </section>
   );
 };

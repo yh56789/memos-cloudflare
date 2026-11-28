@@ -71,8 +71,13 @@ export const toTimestamp = (unixSeconds: number | null | undefined): string | un
   return new Date(unixSeconds * 1000).toISOString();
 };
 
-export const fromTimestamp = (ts: string | null | undefined): number | undefined => {
+export const fromTimestamp = (ts: string | { seconds?: number | string; nanos?: number } | null | undefined): number | undefined => {
   if (!ts) return undefined;
+  // 宽容处理：RFC 3339 字符串（proto3 JSON 规范）或 {seconds,nanos} 对象形态
+  if (typeof ts === "object") {
+    const seconds = Number(ts.seconds);
+    return Number.isFinite(seconds) ? Math.floor(seconds) : undefined;
+  }
   const ms = Date.parse(ts);
   if (Number.isNaN(ms)) return undefined;
   return Math.floor(ms / 1000);

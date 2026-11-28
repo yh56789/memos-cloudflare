@@ -13,6 +13,33 @@ export interface Env {
   ASSETS?: Fetcher;
   BASE_URL: string;
   LOG_LEVEL?: string;
+
+  // ===== 定时备份 =====
+  BACKUP_ENABLED?: string;
+  /** webdav | s3 */
+  BACKUP_PROVIDER?: string;
+  BACKUP_PREFIX?: string;
+  BACKUP_KEEP?: string;
+  BACKUP_INCLUDE_ASSETS?: string;
+  BACKUP_MAX_ASSETS?: string;
+  /** 文件名时间戳时区偏移（分钟），默认 480 = UTC+8 */
+  BACKUP_TZ_OFFSET?: string;
+  /** 每天触发的小时 0-23（本地时间），默认 3；也可在设置页里改 */
+  BACKUP_SCHEDULE_HOUR?: string;
+  /** 手动触发用 token（X-Backup-Token） */
+  BACKUP_TOKEN?: string;
+
+  BACKUP_WEBDAV_URL?: string;
+  BACKUP_WEBDAV_USERNAME?: string;
+  BACKUP_WEBDAV_PASSWORD?: string;
+
+  BACKUP_S3_ENDPOINT?: string;
+  BACKUP_S3_REGION?: string;
+  BACKUP_S3_BUCKET?: string;
+  BACKUP_S3_PREFIX?: string;
+  BACKUP_S3_PATH_STYLE?: string;
+  BACKUP_S3_ACCESS_KEY_ID?: string;
+  BACKUP_S3_SECRET_ACCESS_KEY?: string;
 }
 
 // 用户JWT载荷类型

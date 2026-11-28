@@ -1,5 +1,6 @@
-import { lazy, Suspense } from "react";
+import { Suspense } from "react";
 import { cn } from "@/lib/utils";
+import { lazyWithReload } from "@/utils/lazy";
 import type { MapPoint } from "./types";
 
 interface LazyLocationPickerProps {
@@ -9,7 +10,7 @@ interface LazyLocationPickerProps {
   className?: string;
 }
 
-const LocationPicker = lazy(() => import("./LocationPicker"));
+const LocationPicker = lazyWithReload(() => import("./LocationPicker"));
 
 export const LazyLocationPicker = ({ className, ...props }: LazyLocationPickerProps) => {
   return (
@@ -17,7 +18,7 @@ export const LazyLocationPicker = ({ className, ...props }: LazyLocationPickerPr
       fallback={
         <div
           className={cn(
-            "memo-location-map relative isolate h-72 w-full overflow-hidden rounded-xl border border-border bg-muted/30 shadow-sm",
+            "memo-location-map relative isolate h-72 w-full overflow-hidden rounded-mu-xl border border-mu-line bg-mu-well/30 ",
             className,
           )}
         />

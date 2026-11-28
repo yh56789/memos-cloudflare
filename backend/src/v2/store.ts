@@ -175,6 +175,7 @@ export const memoToApi = (
     relations?: Record<string, unknown>[];
     reactions?: Record<string, unknown>[];
     parent?: string;
+    commentCount?: number;
   } = {},
 ): Record<string, unknown> => {
   const payload = safeParse(row.payload) as Partial<MemoPayload>;
@@ -193,6 +194,7 @@ export const memoToApi = (
     reactions: extra.reactions ?? [],
     property: payload.property ?? { hasLink: false, hasTaskList: false, hasCode: false, hasIncompleteTasks: false, title: "" },
     ...(extra.parent ? { parent: extra.parent } : {}),
+    commentCount: extra.commentCount ?? 0,
     snippet: payload.snippet ?? "",
     ...(payload.location ? { location: payload.location } : {}),
   };
@@ -224,7 +226,7 @@ export const memosToApiWithExtras = async (env: Env, rows: MemoRow[]): Promise<R
   const uids = rows.map((r) => `memos/${r.uid}`);
   const ph = ids.map(() => "?").join(",");
 
-  const [attachments, relations, reactions, parents] = await Promise.all([
+  const [attachments, relations, reactions, parents, commentCounts] = await Promise.all([
     env.DB.prepare(
       `SELECT a.*, m.uid AS memo_uid FROM attachment a JOIN memo m ON m.id = a.memo_id WHERE a.memo_id IN (${ph}) ORDER BY a.id`,
     )
@@ -251,6 +253,13 @@ export const memosToApiWithExtras = async (env: Env, rows: MemoRow[]): Promise<R
     )
       .bind(...ids)
       .all<any>(),
+    // 批量统计评论数，避免逐条 N+1 查询
+    env.DB.prepare(
+      `SELECT related_memo_id AS memo_id, COUNT(*) AS c FROM memo_relation
+       WHERE type = 'COMMENT' AND related_memo_id IN (${ph}) GROUP BY related_memo_id`,
+    )
+      .bind(...ids)
+      .all<{ memo_id: number; c: number }>(),
   ]);
 
   const attachmentsByMemo = new Map<number, Record<string, unknown>[]>();
@@ -281,7 +290,6 @@ export const memosToApiWithExtras = async (env: Env, rows: MemoRow[]): Promise<R
     list.push({
       name: `${r.content_id}/reactions/${r.id}`,
       creator: `users/${r.username}`,
-      contentId: r.content_id,
       reactionType: r.reaction_type,
       createTime: toTimestamp(r.created_ts),
     });
@@ -291,12 +299,16 @@ export const memosToApiWithExtras = async (env: Env, rows: MemoRow[]): Promise<R
   const parentByMemo = new Map<number, string>();
   for (const p of parents.results ?? []) parentByMemo.set(p.memo_id, `memos/${p.parent_uid}`);
 
+  const commentCountByMemo = new Map<number, number>();
+  for (const row of commentCounts.results ?? []) commentCountByMemo.set(row.memo_id, row.c);
+
   return rows.map((row) =>
     memoToApi(row, {
       attachments: attachmentsByMemo.get(row.id) ?? [],
       relations: relationsByMemo.get(row.id) ?? [],
       reactions: reactionsByContent.get(`memos/${row.uid}`) ?? [],
       parent: parentByMemo.get(row.id),
+      commentCount: commentCountByMemo.get(row.id) ?? 0,
     }),
   );
 };

@@ -1,5 +1,5 @@
 import type { Env } from "../../types";
-import { rpc, type RpcContext } from "../router";
+import { rpc, rpcAlias, type RpcContext } from "../router";
 import { ConnectError, invalidArgument, notFound, permissionDenied, toTimestamp, fromTimestamp, unauthenticated } from "../connect";
 import type { AuthContext } from "../auth";
 import {
@@ -24,7 +24,7 @@ import { parseMemoFilter } from "../filter";
 const nowSec = () => Math.floor(Date.now() / 1000);
 
 const VISIBILITIES = new Set(["PRIVATE", "PROTECTED", "PUBLIC"]);
-const DEFAULT_CONTENT_LENGTH_LIMIT = 8192;
+const DEFAULT_CONTENT_LENGTH_LIMIT = 65536;
 
 // ---------- 通用辅助 ----------
 
@@ -209,12 +209,53 @@ const insertMemo = async (env: Env, auth: AuthContext, input: CreateMemoInput): 
   return row;
 };
 
+/** 创建一条评论并写入 COMMENT 关系（CreateMemoComment / CreateMemo(parent) 共用） */
+const createComment = async (
+  ctx: RpcContext,
+  auth: AuthContext,
+  parentName: string,
+  comment: any,
+  commentId?: string,
+): Promise<MemoRow> => {
+  const parentUid = memoUidFromName(parentName);
+  const parent = await getMemoOrThrow(ctx.env, parentUid);
+  assertVisible(ctx.auth, parent);
+
+  const commentRow = await insertMemo(ctx.env, auth, { memo: comment, memoId: commentId });
+  await ctx.env.DB.prepare(
+    `INSERT OR IGNORE INTO memo_relation (memo_id, related_memo_id, type) VALUES (?, ?, 'COMMENT')`,
+  )
+    .bind(commentRow.id, parent.id)
+    .run();
+
+  // 父 memo 作者收到 MEMO_COMMENT 通知（自评不通知）
+  if (parent.creator_id !== auth.userId) {
+    const commentPayload = safeParse(commentRow.payload) as Partial<MemoPayload>;
+    const parentPayload = safeParse(parent.payload) as Partial<MemoPayload>;
+    const message = JSON.stringify({
+      type: "MEMO_COMMENT",
+      memo: `memos/${commentRow.uid}`,
+      relatedMemo: `memos/${parent.uid}`,
+      memoSnippet: commentPayload.snippet ?? "",
+      relatedMemoSnippet: parentPayload.snippet ?? "",
+    });
+    await ctx.env.DB.prepare(
+      `INSERT INTO inbox (created_ts, sender_id, receiver_id, status, message) VALUES (?, ?, ?, 'UNREAD', ?)`,
+    )
+      .bind(nowSec(), auth.userId, parent.creator_id, message)
+      .run();
+  }
+  return commentRow;
+};
+
 // ============================================================
-// CreateMemo
+// CreateMemo（26.11.2：memo.parent 存在时按评论创建）
 // ============================================================
 rpc("MemoService", "CreateMemo", "required", async (req, ctx) => {
   const auth = requireAuth(ctx);
-  const row = await insertMemo(ctx.env, auth, { memo: req.memo, memoId: req.memoId });
+  const row = req.memo?.parent
+    ? await createComment(ctx, auth, req.memo.parent, req.memo, req.memoId)
+    : await insertMemo(ctx.env, auth, { memo: req.memo, memoId: req.memoId });
   return memoToApiFull(ctx.env, row);
 });
 
@@ -230,11 +271,19 @@ rpc("MemoService", "ListMemos", "optional", async (req, ctx) => {
   const orderSql = parseOrderBy(req.orderBy);
   const { limit, offset } = resolvePage(req);
 
-  // 对齐上游：主列表排除 COMMENT 子 memo
-  const notComment = `NOT EXISTS (SELECT 1 FROM memo_relation mr WHERE mr.memo_id = m.id AND mr.type = 'COMMENT')`;
-
+  // 26.11.2 由 filter 控制是否包含评论（parent == null / parent == "memos/xxx"）。
+  // 旧前端的 filter 不含 parent，此时保持原行为默认排除评论，避免兼容性回归。
+  const mentionsParent = /\bparent\b/.test(typeof req.filter === "string" ? req.filter : "");
+  const whereParts = [
+    "m.row_status = ?",
+    visWhere,
+    filterWhere,
+    ...(mentionsParent
+      ? []
+      : [`NOT EXISTS (SELECT 1 FROM memo_relation mr WHERE mr.memo_id = m.id AND mr.type = 'COMMENT')`]),
+  ];
   const sql = `${MEMO_SELECT}
-    WHERE m.row_status = ? AND ${visWhere} AND ${notComment} AND ${filterWhere}
+    WHERE ${whereParts.join(" AND ")}
     ORDER BY ${orderSql} LIMIT ? OFFSET ?`;
   const res = await ctx.env.DB.prepare(sql)
     .bind(state, ...visParams, ...filterParams, limit + 1, offset)
@@ -323,10 +372,11 @@ rpc("MemoService", "UpdateMemo", "required", async (req, ctx) => {
         break;
       }
       case "update_time": {
+        // 前端在内容变更时会只把 update_time 放进 mask、不带具体值，
+        // 语义是「刷新为当前时间」；带了值才按指定时间写入。
         const ts = fromTimestamp(memo.updateTime);
-        if (ts == null) throw invalidArgument("invalid update_time");
         sets.push("updated_ts = ?");
-        params.push(ts);
+        params.push(ts ?? nowSec());
         updateTimeSet = true;
         break;
       }
@@ -417,36 +467,7 @@ rpc("MemoService", "DeleteMemo", "required", async (req, ctx) => {
 // ============================================================
 rpc("MemoService", "CreateMemoComment", "required", async (req, ctx) => {
   const auth = requireAuth(ctx);
-  const parentUid = memoUidFromName(req.name);
-  const parent = await getMemoOrThrow(ctx.env, parentUid);
-  assertVisible(ctx.auth, parent);
-
-  const commentRow = await insertMemo(ctx.env, auth, { memo: req.comment, memoId: req.commentId });
-
-  await ctx.env.DB.prepare(
-    `INSERT OR IGNORE INTO memo_relation (memo_id, related_memo_id, type) VALUES (?, ?, 'COMMENT')`,
-  )
-    .bind(commentRow.id, parent.id)
-    .run();
-
-  // 父 memo 作者收到 MEMO_COMMENT 通知（自评不通知）
-  if (parent.creator_id !== auth.userId) {
-    const commentPayload = safeParse(commentRow.payload) as Partial<MemoPayload>;
-    const parentPayload = safeParse(parent.payload) as Partial<MemoPayload>;
-    const message = JSON.stringify({
-      type: "MEMO_COMMENT",
-      memo: `memos/${commentRow.uid}`,
-      relatedMemo: `memos/${parent.uid}`,
-      memoSnippet: commentPayload.snippet ?? "",
-      relatedMemoSnippet: parentPayload.snippet ?? "",
-    });
-    await ctx.env.DB.prepare(
-      `INSERT INTO inbox (created_ts, sender_id, receiver_id, status, message) VALUES (?, ?, ?, 'UNREAD', ?)`,
-    )
-      .bind(nowSec(), auth.userId, parent.creator_id, message)
-      .run();
-  }
-
+  const commentRow = await createComment(ctx, auth, req.name, req.comment, req.commentId);
   return memoToApiFull(ctx.env, commentRow);
 });
 
@@ -500,14 +521,14 @@ interface ReactionRow {
 const reactionToApi = (row: ReactionRow, username: string): Record<string, unknown> => ({
   name: `${row.content_id}/reactions/${row.id}`,
   creator: `users/${username}`,
-  contentId: row.content_id,
   reactionType: row.reaction_type,
   createTime: toTimestamp(row.created_ts),
 });
 
 rpc("MemoService", "UpsertMemoReaction", "required", async (req, ctx) => {
   const auth = requireAuth(ctx);
-  const memoUid = memoUidFromName(req.name);
+  // 26.11.2 请求字段为 parent，旧前端为 name
+  const memoUid = memoUidFromName(req.parent ?? req.name);
   const memo = await getMemoOrThrow(ctx.env, memoUid);
   assertVisible(ctx.auth, memo);
 
@@ -612,10 +633,11 @@ rpc("MemoService", "DeleteMemoShare", "required", async (req, ctx) => {
   return {};
 });
 
-// GetMemoByShare（公开，凭 token；过期/不存在 → not_found；无视可见性返回完整 memo）
+// GetSharedMemo（26.11.2 名称；旧名 GetMemoByShare）。公开，凭 token；过期/不存在 → not_found
 rpc("MemoService", "GetMemoByShare", "optional", async (req, ctx) => {
-  const shareId = req.shareId;
-  if (typeof shareId !== "string" || !shareId) throw invalidArgument("share_id is required");
+  // 26.11.2 请求字段为 shareToken，旧前端为 shareId
+  const shareId = req.shareToken ?? req.shareId;
+  if (typeof shareId !== "string" || !shareId) throw invalidArgument("share_token is required");
 
   const share = await ctx.env.DB.prepare("SELECT * FROM memo_share WHERE uid = ?").bind(shareId).first<MemoShareRow>();
   if (!share || (share.expires_ts != null && share.expires_ts < nowSec())) {
@@ -626,6 +648,7 @@ rpc("MemoService", "GetMemoByShare", "optional", async (req, ctx) => {
   if (!row) throw notFound("memo not found");
   return memoToApiFull(ctx.env, row);
 });
+rpcAlias("MemoService", "GetMemoByShare", "GetSharedMemo");
 
 // ============================================================
 // GetLinkMetadata（公开；抓取 OG 标签，失败返回空字段）

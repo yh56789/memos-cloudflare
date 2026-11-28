@@ -2,14 +2,17 @@ import { timestampDate } from "@bufbuild/protobuf/wkt";
 import { Code, ConnectError, createClient, type Interceptor } from "@connectrpc/connect";
 import { createConnectTransport } from "@connectrpc/connect-web";
 import { getAccessToken, hasStoredToken, isTokenExpired, REQUEST_TOKEN_EXPIRY_BUFFER_MS, setAccessToken } from "./auth-state";
-import { AIService } from "./types/proto/api/v1/ai_service_pb";
-import { AttachmentService } from "./types/proto/api/v1/attachment_service_pb";
-import { AuthService } from "./types/proto/api/v1/auth_service_pb";
-import { IdentityProviderService } from "./types/proto/api/v1/idp_service_pb";
-import { InstanceService } from "./types/proto/api/v1/instance_service_pb";
-import { MemoService } from "./types/proto/api/v1/memo_service_pb";
-import { ShortcutService } from "./types/proto/api/v1/shortcut_service_pb";
-import { UserService } from "./types/proto/api/v1/user_service_pb";
+import { AIService } from "./types/proto/api/ai_service_pb";
+import { AttachmentService } from "./types/proto/api/attachment_service_pb";
+import { AuthService } from "./types/proto/api/auth_service_pb";
+import { IdentityProviderService } from "./types/proto/api/idp_service_pb";
+import { InstanceService } from "./types/proto/api/instance_service_pb";
+import { MemoService } from "./types/proto/api/memo_service_pb";
+import { SpaceService } from "./types/proto/api/space_service_pb";
+import { UserService } from "./types/proto/api/user_service_pb";
+
+// Cloudflare 同源部署；保留环境变量覆盖以便本地跨域调试和备份 API 复用。
+export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || window.location.origin;
 import { redirectOnAuthFailure } from "./utils/auth-redirect";
 
 interface RequestWithHeader {
@@ -62,10 +65,6 @@ const fetchWithCredentials: typeof globalThis.fetch = (input, init) => {
 };
 
 // Separate transport without auth interceptor to prevent recursion
-// Cloudflare 部署为前后端分离：后端 Worker 与 Pages 前端跨域，
-// baseUrl 从环境变量读取；JSON 格式便于 Worker 端以纯 JSON 实现 Connect 协议。
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || window.location.origin;
-
 const refreshTransport = createConnectTransport({
   baseUrl: API_BASE_URL,
   useBinaryFormat: false,
@@ -82,7 +81,7 @@ async function doRefreshAccessToken(): Promise<void> {
     throw new ConnectError("Refresh token response missing access token", Code.Internal);
   }
 
-  const expiresAt = response.expiresAt ? timestampDate(response.expiresAt) : undefined;
+  const expiresAt = response.accessTokenExpireTime ? timestampDate(response.accessTokenExpireTime) : undefined;
   setAccessToken(response.accessToken, expiresAt);
 }
 
@@ -201,7 +200,7 @@ export const userServiceClient = createClient(UserService, transport);
 export const memoServiceClient = createClient(MemoService, transport);
 export const attachmentServiceClient = createClient(AttachmentService, transport);
 export const aiServiceClient = createClient(AIService, transport);
-export const shortcutServiceClient = createClient(ShortcutService, transport);
+export const spaceServiceClient = createClient(SpaceService, transport);
 
 // Configuration service clients
 export const identityProviderServiceClient = createClient(IdentityProviderService, transport);

@@ -202,3 +202,155 @@ rpc("AttachmentService", "BatchDeleteAttachments", "required", async (request, c
   }
   return {};
 });
+
+// ---------- UploadAttachment（26.11.2 新增，分块上传）----------
+// 上游协议：首次带 spec → 返回 upload_id/committed_size/max_chunk_size；
+// 后续带 upload_id + write_offset + data + finish_write → 返回进度与最终 attachment。
+// Worker 单 isolate 内存会话；跨 isolate 时会话不共享（见最终报告的潜在风险）。
+
+const MAX_CHUNK_SIZE = 2 * 1024 * 1024;
+const UPLOAD_TTL_MS = 30 * 60 * 1000;
+
+interface UploadSession {
+  userId: number;
+  uid: string;
+  filename: string;
+  mimeType: string;
+  memoId: number | null;
+  totalSize: number;
+  chunks: Uint8Array[];
+  committedSize: number;
+  createdAt: number;
+  finished?: { attachment: Record<string, unknown> };
+}
+
+const uploads = new Map<string, UploadSession>();
+
+const pruneUploads = () => {
+  if (uploads.size < 128) return;
+  const cutoff = Date.now() - UPLOAD_TTL_MS;
+  for (const [id, session] of uploads) {
+    if (session.createdAt < cutoff) uploads.delete(id);
+  }
+};
+
+const uploadProgress = (uploadId: string, session: UploadSession) => ({
+  uploadId,
+  committedSize: String(session.committedSize),
+  maxChunkSize: MAX_CHUNK_SIZE,
+});
+
+rpc("AttachmentService", "UploadAttachment", "required", async (request, ctx) => {
+  const auth = ctx.auth!;
+  pruneUploads();
+
+  if (!ctx.env.R2) {
+    throw new ConnectError("failed_precondition", "R2 bucket is not configured");
+  }
+
+  const uploadId = typeof request.uploadId === "string" ? request.uploadId : null;
+
+  // 完成后重放最后一次写入：直接返回已创建的附件
+  if (uploadId) {
+    const existing = uploads.get(uploadId);
+    if (existing?.finished && existing.userId === auth.userId && request.finishWrite === true) {
+      return { ...uploadProgress(uploadId, existing), attachment: existing.finished.attachment };
+    }
+  }
+
+  // 首次调用：创建会话
+  if (request.spec) {
+    const spec = request.spec;
+    const attachment = spec.attachment ?? {};
+    const filename: string = typeof attachment.filename === "string" ? attachment.filename : "";
+    if (!filename) throw invalidArgument("filename is required");
+    const mimeType: string =
+      typeof attachment.type === "string" && attachment.type ? attachment.type : "application/octet-stream";
+    const totalSize = Number(spec.totalSize ?? 0);
+    if (!Number.isFinite(totalSize) || totalSize < 0) throw invalidArgument("invalid total_size");
+    const limitBytes = await getUploadSizeLimitBytes(ctx.env);
+    if (totalSize > limitBytes) {
+      throw invalidArgument(`file size exceeds the limit of ${Math.floor(limitBytes / 1024 / 1024)} MiB`);
+    }
+
+    let uid = newUid();
+    if (typeof spec.attachmentId === "string" && spec.attachmentId) {
+      if (!UID_MATCHER.test(spec.attachmentId)) throw invalidArgument("invalid attachmentId");
+      uid = spec.attachmentId;
+    }
+
+    // 可选绑定到 memo（与 CreateAttachment 相同的权限校验）
+    let memoId: number | null = null;
+    if (typeof attachment.memo === "string" && attachment.memo) {
+      const parsedMemoUid = parseName(attachment.memo, "memos");
+      if (!parsedMemoUid) throw invalidArgument(`invalid memo name: ${attachment.memo}`);
+      const memoRow = await ctx.env.DB.prepare("SELECT id, creator_id FROM memo WHERE uid = ?")
+        .bind(parsedMemoUid)
+        .first<{ id: number; creator_id: number }>();
+      if (!memoRow) throw notFound(`memo ${attachment.memo} not found`);
+      if (memoRow.creator_id !== auth.userId && auth.role !== "ADMIN") {
+        throw permissionDenied("cannot attach to another user's memo");
+      }
+      memoId = memoRow.id;
+    }
+
+    const id = newUid();
+    uploads.set(id, {
+      userId: auth.userId,
+      uid,
+      filename,
+      mimeType,
+      memoId,
+      totalSize: Math.trunc(totalSize),
+      chunks: [],
+      committedSize: 0,
+      createdAt: Date.now(),
+    });
+    return uploadProgress(id, uploads.get(id)!);
+  }
+
+  if (!uploadId) throw invalidArgument("spec or upload_id is required");
+  const session = uploads.get(uploadId);
+  if (!session || session.userId !== auth.userId) throw notFound("upload not found");
+
+  const offset = Number(request.writeOffset ?? 0);
+  if (!Number.isFinite(offset) || offset !== session.committedSize) {
+    throw invalidArgument(`unexpected write_offset: ${request.writeOffset ?? ""}`);
+  }
+  const data = typeof request.data === "string" ? decodeBase64(request.data) : new Uint8Array(0);
+  if (data.byteLength > MAX_CHUNK_SIZE) throw invalidArgument("chunk too large");
+  if (session.committedSize + data.byteLength > session.totalSize) {
+    throw invalidArgument("write exceeds total_size");
+  }
+  session.chunks.push(data);
+  session.committedSize += data.byteLength;
+
+  if (request.finishWrite === true) {
+    if (session.committedSize !== session.totalSize) {
+      throw invalidArgument("committed size does not match total_size");
+    }
+    const bytes = new Uint8Array(session.committedSize);
+    let pos = 0;
+    for (const chunk of session.chunks) {
+      bytes.set(chunk, pos);
+      pos += chunk.byteLength;
+    }
+    const r2Key = `attachments/${session.uid}/${session.filename}`;
+    await ctx.env.R2.put(r2Key, bytes, { httpMetadata: { contentType: session.mimeType } });
+    const now = Math.floor(Date.now() / 1000);
+    await ctx.env.DB.prepare(
+      `INSERT INTO attachment (uid, creator_id, created_ts, updated_ts, filename, type, size, memo_id, storage_type, reference, payload)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'R2', ?, '{}')`,
+    )
+      .bind(session.uid, auth.userId, now, now, session.filename, session.mimeType, bytes.byteLength, session.memoId, r2Key)
+      .run();
+    const row = await getAttachmentByUid(ctx.env, session.uid);
+    if (!row) throw notFound(`attachment ${session.uid} not found after upload`);
+    const attachment = attachmentToApi(row);
+    session.finished = { attachment };
+    session.chunks = []; // 释放内存，但保留会话用于重放
+    return { ...uploadProgress(uploadId, session), attachment };
+  }
+
+  return uploadProgress(uploadId, session);
+});

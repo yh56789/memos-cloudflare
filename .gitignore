@@ -77,6 +77,9 @@ fresh-start.sh
 backend/node_modules/
 frontend/node_modules/
 frontend/dist/
+frontend/dist-bak-*/
+frontend/src-v029-backup/
+backend/dist-dryrun/
 frontend/.vite/
 docs/temp/
 

@@ -3,7 +3,7 @@
 // 其余方法 → "required"
 
 import type { Env } from "../../types";
-import { rpc, type RpcContext } from "../router";
+import { rpc, rpcAlias, type RpcContext } from "../router";
 import { invalidArgument, notFound, permissionDenied, unauthenticated, toTimestamp, ConnectError } from "../connect";
 import { generatePatToken, sha256hex, type AuthContext } from "../auth";
 import { hashPassword } from "../password";
@@ -347,12 +347,49 @@ rpc("UserService", "ListAllUserStats", "optional", async (_req, ctx) => {
     const stats = statsByUserId.get(row.creator_id);
     if (stats) accumulateStats(stats, row);
   }
-  return { stats: [...statsByUserId.values()] };
+  // 26.11.2 字段名为 userStats，旧前端读 stats，两者都输出
+  const stats = [...statsByUserId.values()];
+  return { stats, userStats: stats };
+});
+// 26.11.2 把 ListAllUserStats 改名为 ListUserStats；两种方法名都注册
+rpcAlias("UserService", "ListAllUserStats", "ListUserStats");
+
+// ---------- UserUsage / MemoViews（26.11.2 新增，最小实现）----------
+
+rpc("UserService", "GetUserUsage", "required", async (req, ctx) => {
+  const m = typeof req.name === "string" ? req.name.match(/^users\/([^/]+)\/usage$/) : null;
+  if (!m) throw invalidArgument(`invalid usage name: ${req.name ?? ""}`);
+  const target = await getUserByUsername(ctx.env, m[1]);
+  if (!target) throw notFound(`user not found: users/${m[1]}`);
+  if (!isAdmin(ctx.auth) && ctx.auth?.userId !== target.id) throw permissionDenied("permission denied");
+
+  const [memoCount, storage] = await Promise.all([
+    ctx.env.DB.prepare("SELECT COUNT(*) AS c FROM memo WHERE creator_id = ?").bind(target.id).first<{ c: number }>(),
+    ctx.env.DB.prepare("SELECT COALESCE(SUM(size), 0) AS s FROM attachment WHERE creator_id = ?")
+      .bind(target.id)
+      .first<{ s: number }>(),
+  ]);
+  // int64 在 proto3 JSON 中为字符串
+  return {
+    name: req.name,
+    memoCount: String(memoCount?.c ?? 0),
+    storageBytes: String(storage?.s ?? 0),
+    limits: {},
+    limitIndex: 0,
+  };
+});
+
+rpc("UserService", "ListMemoViews", "required", async (req, ctx) => {
+  const username = parseName(req.parent, "users");
+  if (!username) throw invalidArgument(`invalid parent: ${req.parent}`);
+  await mustGetSettingTarget(ctx, username);
+  // 本 fork 暂不支持自定义视图，返回空列表让前端正常启动
+  return { memoViews: [] };
 });
 
 // ---------- UserSetting（user_setting 表 key=GENERAL/WEBHOOKS）----------
 
-const DEFAULT_GENERAL_SETTING = { locale: "en", memoVisibility: "PRIVATE", theme: "" };
+const DEFAULT_GENERAL_SETTING = { locale: "en", memoVisibility: "PRIVATE", theme: "", saveMediaMetadata: false };
 
 const getUserSettingValue = async (env: Env, userId: number, key: string): Promise<Record<string, any> | null> => {
   const row = await env.DB.prepare("SELECT value FROM user_setting WHERE user_id = ? AND key = ?")
@@ -374,6 +411,20 @@ const getGeneralSetting = async (env: Env, userId: number): Promise<Record<strin
   ...((await getUserSettingValue(env, userId, "GENERAL")) ?? {}),
 });
 
+// 26.11.2 把「Markdown 模式」放到 EDITOR 设置的 editorSetting.sourceMode 中。
+const DEFAULT_EDITOR_SETTING = { sourceMode: false };
+const getEditorSetting = async (env: Env, userId: number): Promise<Record<string, any>> => ({
+  ...DEFAULT_EDITOR_SETTING,
+  ...((await getUserSettingValue(env, userId, "EDITOR")) ?? {}),
+});
+
+// 26.11.2「设置 → 标签」的显示规则存于 TAGS/tagsSetting.tags（map<string, TagMetadata>）。
+const DEFAULT_TAGS_SETTING = { tags: {} };
+const getTagsSetting = async (env: Env, userId: number): Promise<Record<string, any>> => ({
+  ...DEFAULT_TAGS_SETTING,
+  ...((await getUserSettingValue(env, userId, "TAGS")) ?? {}),
+});
+
 /** 解析 users/{u}/settings/{KEY}，并校验 caller 为本人或 ADMIN，返回目标用户 */
 const mustGetSettingTarget = async (ctx: RpcContext, username: string): Promise<UserRow> => {
   const auth = requireAuth(ctx);
@@ -390,22 +441,53 @@ rpc("UserService", "ListUserSettings", "required", async (req, ctx) => {
 
   const settings = [
     { name: `users/${target.username}/settings/GENERAL`, generalSetting: await getGeneralSetting(ctx.env, target.id) },
+    { name: `users/${target.username}/settings/EDITOR`, editorSetting: await getEditorSetting(ctx.env, target.id) },
+    { name: `users/${target.username}/settings/TAGS`, tagsSetting: await getTagsSetting(ctx.env, target.id) },
     { name: `users/${target.username}/settings/WEBHOOKS`, webhooksSetting: { webhooks: await loadWebhooks(ctx.env, target) } },
   ];
-  return { settings, nextPageToken: "", totalSize: settings.length };
+  // 26.11.2 字段名为 userSettings，旧前端读 settings，两者都输出
+  return { settings, userSettings: settings, nextPageToken: "", totalSize: settings.length };
 });
 
 rpc("UserService", "UpdateUserSetting", "required", async (req, ctx) => {
-  const parsed = parseChildName(req.setting?.name, "settings");
-  if (!parsed) throw invalidArgument(`invalid setting name: ${req.setting?.name}`);
-  if (parsed.id !== "GENERAL") throw invalidArgument(`unsupported setting key: ${parsed.id}`);
+  // 26.11.2 请求字段为 userSetting，旧前端为 setting
+  const setting = req.userSetting ?? req.setting;
+  const parsed = parseChildName(setting?.name, "settings");
+  if (!parsed) throw invalidArgument(`invalid setting name: ${setting?.name}`);
+  if (parsed.id !== "GENERAL" && parsed.id !== "EDITOR" && parsed.id !== "TAGS") {
+    throw invalidArgument(`unsupported setting key: ${parsed.id}`);
+  }
   const target = await mustGetSettingTarget(ctx, parsed.username);
 
   const paths = normalizePaths(req);
   if (paths.length === 0) throw invalidArgument("update_mask is required");
 
+  // 26.11.2「设置 → 标签」保存的是 TAGS/tags（map<string, TagMetadata>）。
+  if (parsed.id === "TAGS") {
+    const current = await getTagsSetting(ctx.env, target.id);
+    const incoming = setting?.tagsSetting ?? {};
+    for (const path of paths) {
+      if (path !== "tags") throw invalidArgument(`unsupported update path: ${path}`);
+      current.tags = incoming.tags && typeof incoming.tags === "object" ? incoming.tags : {};
+    }
+    await upsertUserSetting(ctx.env, target.id, "TAGS", current);
+    return { name: `users/${target.username}/settings/TAGS`, tagsSetting: current };
+  }
+
+  // 26.11.2「设置 → 编辑器 → Markdown 模式」写的是 EDITOR/source_mode。
+  if (parsed.id === "EDITOR") {
+    const current = await getEditorSetting(ctx.env, target.id);
+    const incoming = setting?.editorSetting ?? {};
+    for (const path of paths) {
+      if (path !== "source_mode") throw invalidArgument(`unsupported update path: ${path}`);
+      current.sourceMode = incoming.sourceMode === true;
+    }
+    await upsertUserSetting(ctx.env, target.id, "EDITOR", current);
+    return { name: `users/${target.username}/settings/EDITOR`, editorSetting: current };
+  }
+
   const current = await getGeneralSetting(ctx.env, target.id);
-  const incoming = req.setting?.generalSetting ?? {};
+  const incoming = setting?.generalSetting ?? {};
   for (const path of paths) {
     switch (path) {
       case "locale":
@@ -417,12 +499,34 @@ rpc("UserService", "UpdateUserSetting", "required", async (req, ctx) => {
       case "theme":
         current.theme = typeof incoming.theme === "string" ? incoming.theme : current.theme;
         break;
+      case "save_media_metadata":
+        current.saveMediaMetadata = incoming.saveMediaMetadata === true;
+        break;
       default:
         throw invalidArgument(`unsupported update path: ${path}`);
     }
   }
   await upsertUserSetting(ctx.env, target.id, "GENERAL", current);
   return { name: `users/${target.username}/settings/GENERAL`, generalSetting: current };
+});
+
+rpc("UserService", "GetUserSetting", "required", async (req, ctx) => {
+  const parsed = parseChildName(req.name, "settings");
+  if (!parsed) throw invalidArgument(`invalid setting name: ${req.name}`);
+  const target = await mustGetSettingTarget(ctx, parsed.username);
+  if (parsed.id === "GENERAL") {
+    return { name: req.name, generalSetting: await getGeneralSetting(ctx.env, target.id) };
+  }
+  if (parsed.id === "EDITOR") {
+    return { name: req.name, editorSetting: await getEditorSetting(ctx.env, target.id) };
+  }
+  if (parsed.id === "TAGS") {
+    return { name: req.name, tagsSetting: await getTagsSetting(ctx.env, target.id) };
+  }
+  if (parsed.id === "WEBHOOKS") {
+    return { name: req.name, webhooksSetting: { webhooks: await loadWebhooks(ctx.env, target) } };
+  }
+  return { name: req.name };
 });
 
 // ---------- Webhook（存 user_setting key=WEBHOOKS 的 JSON）----------
@@ -433,7 +537,14 @@ interface StoredWebhook {
   displayName: string;
   createTime: string;
   updateTime: string;
+  /** 仅保存在服务端，列表/详情接口只回传 signingSecretSet */
+  signingSecret?: string;
 }
+
+const webhookToApi = (w: StoredWebhook): Record<string, unknown> => {
+  const { signingSecret: _secret, ...rest } = w;
+  return { ...rest, signingSecretSet: Boolean(w.signingSecret) };
+};
 
 const loadWebhooks = async (env: Env, user: UserRow): Promise<StoredWebhook[]> => {
   const value = await getUserSettingValue(env, user.id, "WEBHOOKS");
@@ -448,7 +559,7 @@ rpc("UserService", "ListUserWebhooks", "required", async (req, ctx) => {
   const username = parseName(req.parent, "users");
   if (!username) throw invalidArgument(`invalid parent: ${req.parent}`);
   const target = await mustGetSettingTarget(ctx, username);
-  return { webhooks: await loadWebhooks(ctx.env, target) };
+  return { webhooks: (await loadWebhooks(ctx.env, target)).map(webhookToApi) };
 });
 
 rpc("UserService", "CreateUserWebhook", "required", async (req, ctx) => {
@@ -472,7 +583,7 @@ rpc("UserService", "CreateUserWebhook", "required", async (req, ctx) => {
   };
   webhooks.push(webhook);
   await saveWebhooks(ctx.env, target.id, webhooks);
-  return webhook as unknown as Record<string, unknown>;
+  return webhookToApi(webhook);
 });
 
 rpc("UserService", "UpdateUserWebhook", "required", async (req, ctx) => {
@@ -490,6 +601,9 @@ rpc("UserService", "UpdateUserWebhook", "required", async (req, ctx) => {
       if (typeof req.webhook.url === "string" && req.webhook.url.length > 0) webhook.url = req.webhook.url;
     } else if (path === "display_name") {
       if (typeof req.webhook.displayName === "string") webhook.displayName = req.webhook.displayName;
+    } else if (path === "signing_secret") {
+      if (typeof req.webhook.signingSecret !== "string") throw invalidArgument("signing_secret is required");
+      webhook.signingSecret = req.webhook.signingSecret;
     } else {
       throw invalidArgument(`unsupported update path: ${path}`);
     }
@@ -503,7 +617,7 @@ rpc("UserService", "UpdateUserWebhook", "required", async (req, ctx) => {
   }
   webhook.updateTime = toTimestamp(Math.floor(Date.now() / 1000))!;
   await saveWebhooks(ctx.env, target.id, webhooks);
-  return webhook as unknown as Record<string, unknown>;
+  return webhookToApi(webhook);
 });
 
 rpc("UserService", "DeleteUserWebhook", "required", async (req, ctx) => {
@@ -516,6 +630,15 @@ rpc("UserService", "DeleteUserWebhook", "required", async (req, ctx) => {
   if (next.length === webhooks.length) throw notFound(`webhook not found: ${req.name}`);
   await saveWebhooks(ctx.env, target.id, next);
   return {};
+});
+
+rpc("UserService", "GetUserWebhookSigningSecret", "required", async (req, ctx) => {
+  const parsed = parseChildName(req.name, "webhooks");
+  if (!parsed) throw invalidArgument(`invalid webhook name: ${req.name}`);
+  const target = await mustGetSettingTarget(ctx, parsed.username);
+  const webhook = (await loadWebhooks(ctx.env, target)).find((w) => w.name === req.name);
+  if (!webhook) throw notFound(`webhook not found: ${req.name}`);
+  return { signingSecret: webhook.signingSecret ?? "" };
 });
 
 // ---------- PersonalAccessToken ----------
@@ -607,6 +730,9 @@ interface IdentityRow {
 
 const identityToApi = (username: string, row: IdentityRow): Record<string, unknown> => ({
   name: `users/${username}/linkedIdentities/${row.id}`,
+  // 26.11.2 字段名 identityProvider / externalUid，旧字段同时保留
+  identityProvider: `identity-providers/${row.provider}`,
+  externalUid: String(row.extern_uid),
   idpName: `identity-providers/${row.provider}`,
   externUid: String(row.extern_uid),
 });
@@ -620,6 +746,19 @@ rpc("UserService", "ListLinkedIdentities", "required", async (req, ctx) => {
     .bind(target.id)
     .all<IdentityRow>();
   return { linkedIdentities: (rows.results ?? []).map((r) => identityToApi(target.username, r)) };
+});
+
+rpc("UserService", "GetLinkedIdentity", "required", async (req, ctx) => {
+  const parsed = parseChildName(req.name, "linkedIdentities");
+  if (!parsed) throw invalidArgument(`invalid linked identity name: ${req.name}`);
+  const target = await mustGetSettingTarget(ctx, parsed.username);
+  const id = Number(parsed.id);
+  if (!Number.isInteger(id)) throw invalidArgument(`invalid linked identity id: ${parsed.id}`);
+  const row = await ctx.env.DB.prepare("SELECT * FROM user_identity WHERE id = ? AND user_id = ?")
+    .bind(id, target.id)
+    .first<IdentityRow>();
+  if (!row) throw notFound(`linked identity not found: ${req.name}`);
+  return identityToApi(target.username, row);
 });
 
 rpc("UserService", "CreateLinkedIdentity", "required", async (req, ctx) => {

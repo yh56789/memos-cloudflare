@@ -9,11 +9,26 @@ LOG_LEVEL = "info"
 # 留空则 instanceUrl 回退为请求 origin（单 Worker 同源部署推荐留空）
 BASE_URL = ""
 
+# ===== 定时备份（详见仓库根目录 BACKUP.md）=====
+# 下面这些只是「默认值」：在 设置 → 备份数据 里保存过配置后，以页面上的为准。
+# 凭据（用户名/密码 / AK-SK）也可以直接在设置页填，会加密存进 D1。
+BACKUP_ENABLED = "false"      # 是否开启定时备份
+BACKUP_PROVIDER = "webdav"    # webdav | s3（仅在设置页未添加任何备份位置时作为兜底单目标）
+BACKUP_PREFIX = "memos-backup"
+BACKUP_KEEP = "7"             # 远端保留最近 N 份 .sql
+BACKUP_INCLUDE_ASSETS = "false" # 是否同时把 R2 附件上传到远端
+BACKUP_MAX_ASSETS = "200"     # 单次最多上传多少个附件（增量，已有的会跳过）
+BACKUP_TZ_OFFSET = "480"      # 备份文件名时间戳时区（分钟），480 = UTC+8
+BACKUP_SCHEDULE_HOUR = "3"    # 每天几点执行（本地时间 0-23）
+
 # Secrets - set via wrangler secret put
 # JWT_SECRET
 # ALLOWED_ORIGINS  
 # R2_ACCESS_KEY_ID
 # R2_SECRET_ACCESS_KEY
+# BACKUP_WEBDAV_USERNAME / BACKUP_WEBDAV_PASSWORD
+# 或 BACKUP_S3_ACCESS_KEY_ID / BACKUP_S3_SECRET_ACCESS_KEY
+# BACKUP_TOKEN（可选：给脚本用的手动触发 token）
 
 # 单 Worker 同源部署：Worker 同时托管前端静态资源与 API
 [assets]
@@ -23,11 +38,16 @@ binding = "ASSETS"
 [[d1_databases]]
 binding = "DB"
 database_name = "memos"
-database_id = "b14d1661-a470-4fbd-bb71-f8600340ab54"
+database_id = "995c9594-f81c-4107-a855-106cfba43e45"
 
 [[r2_buckets]]
 binding = "R2"
 bucket_name = "memos-assets"
+
+# 定时备份触发：每小时检查一次，命中「设置 → 备份数据」里选的整点才真正执行
+# （默认 03:00，时区由 BACKUP_TZ_OFFSET 决定，480 = UTC+8）
+[triggers]
+crons = ["0 * * * *"]
 
 [env.staging]
 name = "memos-cloudflare-staging"

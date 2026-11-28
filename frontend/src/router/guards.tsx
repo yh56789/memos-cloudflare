@@ -1,32 +1,21 @@
 import { Navigate, Outlet, useLocation, useSearchParams } from "react-router-dom";
+import { useAuth } from "@/contexts/AuthContext";
+import { useInstance } from "@/contexts/InstanceContext";
 import useCurrentUser from "@/hooks/useCurrentUser";
 import { AUTH_REDIRECT_PARAM, buildAuthRoute, getSafeRedirectPath } from "@/utils/auth-redirect";
 import { ROUTES } from "./routes";
 
-/**
- * Index-route gate mounted at `/`. Authenticated visitors fall through to the
- * nested Home page; unauthenticated visitors are redirected to `/explore`,
- * preserving the original query string and hash so bookmarks like `/?filter=foo`
- * keep working.
- */
-export const LandingRoute = () => {
-  const currentUser = useCurrentUser();
-  const location = useLocation();
+/** Waits for instance settings used by public/auth pages to settle. */
+export const RequireInstanceInitializationRoute = () => {
+  const { isInitialized } = useInstance();
+  return isInitialized ? <Outlet /> : null;
+};
 
-  if (!currentUser) {
-    return (
-      <Navigate
-        to={{
-          pathname: ROUTES.EXPLORE,
-          search: location.search,
-          hash: location.hash,
-        }}
-        replace
-      />
-    );
-  }
-
-  return <Outlet />;
+/** Keeps non-feed authenticated pages behind all display-sensitive settings. */
+export const RequireFullInitializationRoute = () => {
+  const { isInitialized: authInitialized } = useAuth();
+  const { isInitialized: instanceInitialized } = useInstance();
+  return authInitialized && instanceInitialized ? <Outlet /> : null;
 };
 
 /**
